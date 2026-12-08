@@ -100,7 +100,11 @@ static const char* GetFileBasename(const char* file) {
 #if defined(__linux__)
 static int OpenKmsg() {
 #if defined(__ANDROID__)
-  // pick up 'file /dev/kmsg w' environment from daemon's init rc file
+  // Pick up `file /dev/kmsg w` environment from a daemon's init .rc file.
+  // If you're wondering why you're not seeing kernel logs from your daemon,
+  // it's probably because you're missing that line in your .rc file!
+  // You'll also need to `allow <your_domain> kmsg_device:chr_file w_file_perms;`
+  // in `system/sepolocy/private/<your_domain>.te`.
   const auto val = getenv("ANDROID_FILE__dev_kmsg");
   if (val != nullptr) {
     int fd;
@@ -110,6 +114,8 @@ static int OpenKmsg() {
     }
   }
 #endif
+  // Note that this is _not_ the normal case: this is primarily for init itself.
+  // Most other code will need to inherit an fd from init, as described above.
   return TEMP_FAILURE_RETRY(open("/dev/kmsg", O_WRONLY | O_CLOEXEC));
 }
 #endif
@@ -200,33 +206,11 @@ static AbortFunction& Aborter() {
   return aborter;
 }
 
-// Only used for Q fallback.
-static std::recursive_mutex& TagLock() {
-  static auto& tag_lock = *new std::recursive_mutex();
-  return tag_lock;
-}
-// Only used for Q fallback.
-static std::string* gDefaultTag;
-
 void SetDefaultTag(const std::string& tag) {
-  if (__builtin_available(android 30, *)) {
-    __android_log_set_default_tag(tag.c_str());
-  } else {
-    std::lock_guard<std::recursive_mutex> lock(TagLock());
-    if (gDefaultTag != nullptr) {
-      delete gDefaultTag;
-      gDefaultTag = nullptr;
-    }
-    if (!tag.empty()) {
-      gDefaultTag = new std::string(tag);
-    }
-  }
+  __android_log_set_default_tag(tag.c_str());
 }
 
 static bool gInitialized = false;
-
-// Only used for Q fallback.
-static LogSeverity gMinimumLogSeverity = INFO;
 
 #if defined(__linux__)
 static void KernelLogLine(const char* msg, int length, android::base::LogSeverity severity,
@@ -277,16 +261,10 @@ void KernelLogger(android::base::LogId, android::base::LogSeverity severity, con
 
 void StderrLogger(LogId, LogSeverity severity, const char* tag, const char* file, unsigned int line,
                   const char* message) {
-  struct tm now;
-  time_t t = time(nullptr);
-
-#if defined(_WIN32)
-  localtime_s(&now, &t);
-#else
-  localtime_r(&t, &now);
-#endif
+  struct timespec ts;
+  clock_gettime(CLOCK_REALTIME, &ts);
   auto output_string =
-      StderrOutputGenerator(now, getpid(), GetThreadId(), severity, tag, file, line, message);
+      StderrOutputGenerator(ts, getpid(), GetThreadId(), severity, tag, file, line, message);
 
   fputs(output_string.c_str(), stderr);
 }
@@ -299,6 +277,15 @@ void StdioLogger(LogId, LogSeverity severity, const char* /*tag*/, const char* /
   } else {
     fprintf(stdout, "%s\n", message);
   }
+}
+
+LogFunction TeeLogger(LogFunction&& l1, LogFunction&& l2) {
+  return [l1 = std::move(l1), l2 = std::move(l2)](LogId id, LogSeverity severity, const char* tag,
+                                                  const char* file, unsigned int line,
+                                                  const char* message) {
+    l1(id, severity, tag, file, line, message);
+    l2(id, severity, tag, file, line, message);
+  };
 }
 
 void DefaultAborter(const char* abort_message) {
@@ -314,13 +301,9 @@ static void LogdLogChunk(LogId id, LogSeverity severity, const char* tag, const 
   int32_t lg_id = LogIdTolog_id_t(id);
   int32_t priority = LogSeverityToPriority(severity);
 
-  if (__builtin_available(android 30, *)) {
-    __android_log_message log_message = {sizeof(__android_log_message),     lg_id, priority, tag,
-                                         static_cast<const char*>(nullptr), 0,     message};
-    __android_log_logd_logger(&log_message);
-  } else {
-    __android_log_buf_print(lg_id, priority, tag, "%s", message);
-  }
+  __android_log_message log_message = {sizeof(__android_log_message),     lg_id, priority, tag,
+                                       static_cast<const char*>(nullptr), 0,     message};
+  __android_log_logd_logger(&log_message);
 }
 
 LogdLogger::LogdLogger(LogId default_log_id) : default_log_id_(default_log_id) {}
@@ -396,15 +379,13 @@ LogFunction SetLogger(LogFunction&& logger) {
   LogFunction old_logger = std::move(Logger());
   Logger() = std::move(logger);
 
-  if (__builtin_available(android 30, *)) {
-    __android_log_set_logger([](const struct __android_log_message* log_message) {
-      auto log_id = log_id_tToLogId(log_message->buffer_id);
-      auto severity = PriorityToLogSeverity(log_message->priority);
+  __android_log_set_logger([](const struct __android_log_message* log_message) {
+    auto log_id = log_id_tToLogId(log_message->buffer_id);
+    auto severity = PriorityToLogSeverity(log_message->priority);
 
-      Logger()(log_id, severity, log_message->tag, log_message->file, log_message->line,
-               log_message->message);
-    });
-  }
+    Logger()(log_id, severity, log_message->tag, log_message->file, log_message->line,
+             log_message->message);
+  });
   return old_logger;
 }
 
@@ -412,9 +393,7 @@ AbortFunction SetAborter(AbortFunction&& aborter) {
   AbortFunction old_aborter = std::move(Aborter());
   Aborter() = std::move(aborter);
 
-  if (__builtin_available(android 30, *)) {
-    __android_log_set_aborter([](const char* abort_message) { Aborter()(abort_message); });
-  }
+  __android_log_set_aborter([](const char* abort_message) { Aborter()(abort_message); });
   return old_aborter;
 }
 
@@ -424,14 +403,14 @@ class LogMessageData {
  public:
   LogMessageData(const char* file, unsigned int line, LogSeverity severity, const char* tag,
                  int error)
-      : file_(GetFileBasename(file)),
+      : file_(file),
         line_number_(line),
         severity_(severity),
         tag_(tag),
         error_(error) {}
 
   const char* GetFile() const {
-    return file_;
+    return GetFileBasename(file_);
   }
 
   unsigned int GetLineNumber() const {
@@ -477,7 +456,7 @@ LogMessage::LogMessage(const char* file, unsigned int line, LogSeverity severity
 
 LogMessage::~LogMessage() {
   // Check severity again. This is duplicate work wrt/ LOG macros, but not LOG_STREAM.
-  if (!WOULD_LOG(data_->GetSeverity())) {
+  if (!WOULD_LOG_WITH_TAG(data_->GetSeverity(), data_->GetTag())) {
     return;
   }
 
@@ -500,11 +479,7 @@ LogMessage::~LogMessage() {
 
   // Abort if necessary.
   if (data_->GetSeverity() == FATAL) {
-    if (__builtin_available(android 30, *)) {
-      __android_log_call_aborter(msg.c_str());
-    } else {
-      Aborter()(msg.c_str());
-    }
+    __android_log_call_aborter(msg.c_str());
   }
 }
 
@@ -515,53 +490,23 @@ std::ostream& LogMessage::stream() {
 void LogMessage::LogLine(const char* file, unsigned int line, LogSeverity severity, const char* tag,
                          const char* message) {
   int32_t priority = LogSeverityToPriority(severity);
-  if (__builtin_available(android 30, *)) {
-    __android_log_message log_message = {
-        sizeof(__android_log_message), LOG_ID_DEFAULT, priority, tag, file, line, message};
-    __android_log_write_log_message(&log_message);
-  } else {
-    if (tag == nullptr) {
-      std::lock_guard<std::recursive_mutex> lock(TagLock());
-      if (gDefaultTag == nullptr) {
-        gDefaultTag = new std::string(getprogname());
-      }
-
-      Logger()(DEFAULT, severity, gDefaultTag->c_str(), file, line, message);
-    } else {
-      Logger()(DEFAULT, severity, tag, file, line, message);
-    }
-  }
+  __android_log_message log_message = {
+      sizeof(__android_log_message), LOG_ID_DEFAULT, priority, tag, file, line, message};
+  __android_log_write_log_message(&log_message);
 }
 
 LogSeverity GetMinimumLogSeverity() {
-  if (__builtin_available(android 30, *)) {
-    return PriorityToLogSeverity(__android_log_get_minimum_priority());
-  } else {
-    return gMinimumLogSeverity;
-  }
+  return PriorityToLogSeverity(__android_log_get_minimum_priority());
 }
 
 bool ShouldLog(LogSeverity severity, const char* tag) {
-  // Even though we're not using the R liblog functions in this function, if we're running on Q,
-  // we need to fall back to using gMinimumLogSeverity, since __android_log_is_loggable() will not
-  // take into consideration the value from SetMinimumLogSeverity().
-  if (__builtin_available(android 30, *)) {
-    int32_t priority = LogSeverityToPriority(severity);
-    return __android_log_is_loggable(priority, tag, ANDROID_LOG_INFO);
-  } else {
-    return severity >= gMinimumLogSeverity;
-  }
+  int32_t priority = LogSeverityToPriority(severity);
+  return __android_log_is_loggable(priority, tag, ANDROID_LOG_INFO);
 }
 
 LogSeverity SetMinimumLogSeverity(LogSeverity new_severity) {
-  if (__builtin_available(android 30, *)) {
-    int32_t priority = LogSeverityToPriority(new_severity);
-    return PriorityToLogSeverity(__android_log_set_minimum_priority(priority));
-  } else {
-    LogSeverity old_severity = gMinimumLogSeverity;
-    gMinimumLogSeverity = new_severity;
-    return old_severity;
-  }
+  int32_t priority = LogSeverityToPriority(new_severity);
+  return PriorityToLogSeverity(__android_log_set_minimum_priority(priority));
 }
 
 ScopedLogSeverity::ScopedLogSeverity(LogSeverity new_severity) {

@@ -29,6 +29,8 @@
 #ifndef ANDROID_SENSOR_H
 #define ANDROID_SENSOR_H
 
+#include <sys/cdefs.h>
+
 /******************************************************************
  *
  * IMPORTANT NOTICE:
@@ -52,11 +54,13 @@
 #include <math.h>
 #include <stdint.h>
 
+// This file may also be built on glibc or on Windows/MacOS libc's, so no-op
+// and deprecated definitions are provided.
 #if !defined(__INTRODUCED_IN)
 #define __INTRODUCED_IN(__api_level) /* nothing */
 #endif
 #if !defined(__DEPRECATED_IN)
-#define __DEPRECATED_IN(__api_level) __attribute__((__deprecated__))
+#define __DEPRECATED_IN(__api_level, msg) __attribute__((__deprecated__(msg)))
 #endif
 
 #ifdef __cplusplus
@@ -317,6 +321,13 @@ enum {
      * relative to true north in degrees.
      */
     ASENSOR_TYPE_HEADING = 42,
+    /**
+     * {@link ASENSOR_TYPE_MOISTURE_INTRUSION}
+     * reporting-mode: on-change
+     *
+     * A moisture sensor that detects water intrusion within the chassis of a device
+     */
+    ASENSOR_TYPE_MOISTURE_INTRUSION = 43,
 };
 
 /**
@@ -345,7 +356,7 @@ enum {
     AREPORTING_MODE_CONTINUOUS = 0,
     /** reporting on change */
     AREPORTING_MODE_ON_CHANGE = 1,
-    /** on shot reporting */
+    /** one shot reporting */
     AREPORTING_MODE_ONE_SHOT = 2,
     /** special trigger reporting */
     AREPORTING_MODE_SPECIAL_TRIGGER = 3
@@ -596,17 +607,24 @@ typedef struct AHeadingEvent {
     float accuracy;
 } AHeadingEvent;
 
+// LINT.IfChange
 /**
  * Information that describes a sensor event, refer to
  * <a href="/reference/android/hardware/SensorEvent">SensorEvent</a> for additional
  * documentation.
+ *
+ * NOTE: changes to this struct has to be backward compatible and reflected in
+ * sensors_event_t
  */
-/* NOTE: changes to this struct has to be backward compatible */
 typedef struct ASensorEvent {
-    int32_t version; /* sizeof(struct ASensorEvent) */
-    int32_t sensor;  /** The sensor that generates this event */
-    int32_t type;    /** Sensor type for the event, such as {@link ASENSOR_TYPE_ACCELEROMETER} */
-    int32_t reserved0; /** do not use */
+    /* sizeof(struct ASensorEvent) */
+    int32_t version;
+    /** The sensor that generates this event */
+    int32_t sensor;
+    /** Sensor type for the event, such as {@link ASENSOR_TYPE_ACCELEROMETER} */
+    int32_t type;
+    /** do not use */
+    int32_t reserved0;
     /**
      * The time in nanoseconds at which the event happened, and its behavior
      * is identical to <a href="/reference/android/hardware/SensorEvent#timestamp">
@@ -646,6 +664,7 @@ typedef struct ASensorEvent {
     uint32_t flags;
     int32_t reserved1[3];
 } ASensorEvent;
+// LINT.ThenChange(hardware/libhardware/include/hardware/sensors.h)
 
 struct ASensorManager;
 /**
@@ -736,7 +755,8 @@ typedef ASensorRef const* ASensorList;
  *     ASensorManager* sensorManager = ASensorManager_getInstance();
  *
  */
-ASensorManager* ASensorManager_getInstance() __DEPRECATED_IN(26);
+ASensorManager* ASensorManager_getInstance()
+        __DEPRECATED_IN(26, "Use ASensorManager_getInstanceForPackage instead");
 
 /**
  * Get a reference to the sensor manager. ASensorManager is a singleton
@@ -793,10 +813,8 @@ ASensor const* ASensorManager_getDefaultSensor(ASensorManager* manager, int type
 /**
  * Returns the default sensor with the given type and wakeUp properties or NULL if no sensor
  * of this type and wakeUp properties exists.
- *
- * Available since API level 21.
  */
-ASensor const* ASensorManager_getDefaultSensorEx(ASensorManager* manager, int type, bool wakeUp) __INTRODUCED_IN(21);
+ASensor const* ASensorManager_getDefaultSensorEx(ASensorManager* manager, int type, bool wakeUp);
 
 /**
  * Creates a new sensor event queue and associate it with a looper.
@@ -1054,38 +1072,28 @@ int ASensor_getMinDelay(ASensor const* sensor);
 /**
  * Returns the maximum size of batches for this sensor. Batches will often be
  * smaller, as the hardware fifo might be used for other sensors.
- *
- * Available since API level 21.
  */
-int ASensor_getFifoMaxEventCount(ASensor const* sensor) __INTRODUCED_IN(21);
+int ASensor_getFifoMaxEventCount(ASensor const* sensor);
 
 /**
  * Returns the hardware batch fifo size reserved to this sensor.
- *
- * Available since API level 21.
  */
-int ASensor_getFifoReservedEventCount(ASensor const* sensor) __INTRODUCED_IN(21);
+int ASensor_getFifoReservedEventCount(ASensor const* sensor);
 
 /**
  * Returns this sensor's string type.
- *
- * Available since API level 21.
  */
-const char* ASensor_getStringType(ASensor const* sensor) __INTRODUCED_IN(21);
+const char* ASensor_getStringType(ASensor const* sensor);
 
 /**
  * Returns the reporting mode for this sensor. One of AREPORTING_MODE_* constants.
- *
- * Available since API level 21.
  */
-int ASensor_getReportingMode(ASensor const* sensor) __INTRODUCED_IN(21);
+int ASensor_getReportingMode(ASensor const* sensor);
 
 /**
  * Returns true if this is a wake up sensor, false otherwise.
- *
- * Available since API level 21.
  */
-bool ASensor_isWakeUpSensor(ASensor const* sensor) __INTRODUCED_IN(21);
+bool ASensor_isWakeUpSensor(ASensor const* sensor);
 
 /**
  * Test if sensor supports a certain type of direct channel.

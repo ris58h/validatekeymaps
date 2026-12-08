@@ -9,16 +9,20 @@ EOF
 
 patch -p0 -i emscripten/platform.patch
 
-em++ -O2 -o validatekeymaps.js -std=c++17 "$@" \
+em++ -O2 -o validatekeymaps.js -std=c++23 "$@" \
+  -isystem compat/native/include \
+  -isystem platform/frameworks/native/libs/binder/include \
+  -isystem compat/include \
+  -isystem platform/bionic/libc/kernel/uapi \
   -isystem platform/external/fmtlib/include \
   -isystem platform/frameworks/native/include \
-  -isystem platform/frameworks/native/libs/gui/include \
+  -isystem platform/frameworks/native/libs/arect/include \
   -isystem platform/frameworks/native/libs/math/include \
   -isystem platform/frameworks/native/libs/ui/include \
   -isystem platform/libnativehelper/include_jni \
   -isystem platform/system/core/libcutils/include \
-  -isystem platform/system/core/libsystem/include \
   -isystem platform/system/core/libutils/include \
+  -isystem platform/system/core/libutils/binder/include \
   -isystem platform/system/libbase/include \
   -isystem platform/system/logging/liblog/include \
   -isystem emscripten/include \

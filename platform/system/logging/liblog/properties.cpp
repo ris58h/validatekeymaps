@@ -31,8 +31,7 @@
 #include "logger_write.h"
 
 #ifdef __ANDROID__
-#define _REALLY_INCLUDE_SYS__SYSTEM_PROPERTIES_H_
-#include <sys/_system_properties.h>
+#include <sys/system_properties.h>
 
 static pthread_mutex_t lock_loggable = PTHREAD_MUTEX_INITIALIZER;
 
@@ -53,34 +52,31 @@ static void unlock() {
   pthread_mutex_unlock(&lock_loggable);
 }
 
-struct cache {
+struct cached_char {
   const prop_info* pinfo;
   uint32_t serial;
-};
-
-struct cache_char {
-  struct cache cache;
   unsigned char c;
 };
 
-static int check_cache(struct cache* cache) {
+static int check_cache(cached_char* cache) {
   return cache->pinfo && __system_property_serial(cache->pinfo) != cache->serial;
 }
 
 #define BOOLEAN_TRUE 0xFF
 #define BOOLEAN_FALSE 0xFE
 
-static void refresh_cache(struct cache_char* cache, const char* key) {
-  char buf[PROP_VALUE_MAX];
-
-  if (!cache->cache.pinfo) {
-    cache->cache.pinfo = __system_property_find(key);
-    if (!cache->cache.pinfo) {
+static void refresh_cache(cached_char* cache, const char* key) {
+  if (!cache->pinfo) {
+    cache->pinfo = __system_property_find(key);
+    if (!cache->pinfo) {
       return;
     }
   }
-  cache->cache.serial = __system_property_serial(cache->cache.pinfo);
-  __system_property_read(cache->cache.pinfo, 0, buf);
+  cache->serial = __system_property_serial(cache->pinfo);
+
+  // __system_property_read() can't fail because we're using an existing prop_info*.
+  char buf[PROP_VALUE_MAX] __attribute__((__uninitialized__));
+  __system_property_read(cache->pinfo, 0, buf);
   switch (buf[0]) {
     case 't':
     case 'T':
@@ -104,22 +100,28 @@ static int __android_log_level(const char* tag, size_t tag_len) {
 
   /*
    * Single layer cache of four properties. Priorities are:
-   *    log.tag.<tag>
    *    persist.log.tag.<tag>
-   *    log.tag
+   *    log.tag.<tag>
    *    persist.log.tag
+   *    log.tag
    * Where the missing tag matches all tags and becomes the
    * system global default. We do not support ro.log.tag* .
    */
   static std::string* last_tag = new std::string;
   static uint32_t global_serial;
   uint32_t current_global_serial;
-  static cache_char tag_cache[2];
-  static cache_char global_cache[2];
+  static cached_char tag_cache[2];
+  static cached_char global_cache[2];
 
-  static const char* log_namespace = "persist.log.tag.";
-  char key[strlen(log_namespace) + tag_len + 1];
-  strcpy(key, log_namespace);
+  // This function is a hotspot, so micro-optimize the string construction.
+  // We don't need a trailing \0 here because it will either be overwritten (if tag_len != 0)
+  // or we'll overwrite the '.' with a \0 in the switch default case.
+  // It's worth the saving because the string happens to be exactly 16 bytes long without the \0,
+  // so we can copy it with just two instructions on arm64.
+  // We use __builtin_memcpy() throughout this function to avoid any fortify overhead.
+  static const char log_namespace[] = "persist.log.tag.";
+  char key[strlen(log_namespace) + tag_len + 1] __attribute__((__uninitialized__));
+  __builtin_memcpy(key, log_namespace, strlen(log_namespace));
 
   bool locked = trylock();
   bool change_detected, global_change_detected;
@@ -129,12 +131,12 @@ static int __android_log_level(const char* tag, size_t tag_len) {
   if (locked) {
     // Check all known serial numbers for changes.
     for (size_t i = 0; i < arraysize(tag_cache); ++i) {
-      if (check_cache(&tag_cache[i].cache)) {
+      if (check_cache(&tag_cache[i])) {
         change_detected = true;
       }
     }
     for (size_t i = 0; i < arraysize(global_cache); ++i) {
-      if (check_cache(&global_cache[i].cache)) {
+      if (check_cache(&global_cache[i])) {
         global_change_detected = true;
       }
     }
@@ -152,21 +154,22 @@ static int __android_log_level(const char* tag, size_t tag_len) {
       if (last_tag->compare(0, last_tag->size(), tag, tag_len) != 0) {
         // Invalidate log.tag.<tag> cache.
         for (size_t i = 0; i < arraysize(tag_cache); ++i) {
-          tag_cache[i].cache.pinfo = NULL;
+          tag_cache[i].pinfo = nullptr;
           tag_cache[i].c = '\0';
         }
         last_tag->assign(tag, tag_len);
         local_change_detected = true;
       }
     }
-    *stpncpy(key + strlen(log_namespace), tag, tag_len) = '\0';
+    __builtin_memcpy(key + strlen(log_namespace), tag, tag_len);
+    key[strlen(log_namespace) + tag_len] = '\0';
 
     for (size_t i = 0; i < arraysize(tag_cache); ++i) {
-      cache_char* cache = &tag_cache[i];
-      cache_char temp_cache;
+      cached_char* cache = &tag_cache[i];
+      cached_char temp_cache;
 
       if (!locked) {
-        temp_cache.cache.pinfo = NULL;
+        temp_cache.pinfo = nullptr;
         temp_cache.c = '\0';
         cache = &temp_cache;
       }
@@ -197,13 +200,13 @@ static int __android_log_level(const char* tag, size_t tag_len) {
       key[strlen(log_namespace) - 1] = '\0';
 
       for (size_t i = 0; i < arraysize(global_cache); ++i) {
-        cache_char* cache = &global_cache[i];
-        cache_char temp_cache;
+        cached_char* cache = &global_cache[i];
+        cached_char temp_cache;
 
         if (!locked) {
           temp_cache = *cache;
-          if (temp_cache.cache.pinfo != cache->cache.pinfo) {  // check atomic
-            temp_cache.cache.pinfo = NULL;
+          if (temp_cache.pinfo != cache->pinfo) {  // check atomic
+            temp_cache.pinfo = nullptr;
             temp_cache.c = '\0';
           }
           cache = &temp_cache;
@@ -270,66 +273,31 @@ int __android_log_is_debuggable() {
   return is_debuggable;
 }
 
-/*
- * For properties that are read often, but generally remain constant.
- * Since a change is rare, we will accept a trylock failure gracefully.
- * Use a separate lock from is_loggable to keep contention down b/25563384.
- */
-struct cache2_char {
-  pthread_mutex_t lock;
-  uint32_t serial;
-  const char* key_persist;
-  struct cache_char cache_persist;
-  const char* key_ro;
-  struct cache_char cache_ro;
-  unsigned char (*const evaluate)(const struct cache2_char* self);
-};
+int __android_log_security() {
+  static pthread_mutex_t security_lock = PTHREAD_MUTEX_INITIALIZER;
+  static cached_char security_prop = {nullptr, 0xFFFFFFFF, BOOLEAN_FALSE};
+  static uint32_t security_serial = 0;
 
-static inline unsigned char do_cache2_char(struct cache2_char* self) {
-  uint32_t current_serial;
-  int change_detected;
-  unsigned char c;
-
-  if (pthread_mutex_trylock(&self->lock)) {
+  if (pthread_mutex_trylock(&security_lock)) {
     /* We are willing to accept some race in this context */
-    return self->evaluate(self);
+    return security_prop.c == BOOLEAN_TRUE;
   }
 
-  change_detected = check_cache(&self->cache_persist.cache) || check_cache(&self->cache_ro.cache);
-  current_serial = __system_property_area_serial();
-  if (current_serial != self->serial) {
+  int change_detected = check_cache(&security_prop);
+  uint32_t current_serial = __system_property_area_serial();
+  if (current_serial != security_serial) {
     change_detected = 1;
   }
   if (change_detected) {
-    refresh_cache(&self->cache_persist, self->key_persist);
-    refresh_cache(&self->cache_ro, self->key_ro);
-    self->serial = current_serial;
+    refresh_cache(&security_prop, "persist.logd.security");
+    security_serial = current_serial;
   }
-  c = self->evaluate(self);
 
-  pthread_mutex_unlock(&self->lock);
+  int res = security_prop.c == BOOLEAN_TRUE;
 
-  return c;
-}
+  pthread_mutex_unlock(&security_lock);
 
-/*
- * Security state generally remains constant, but the DO must be able
- * to turn off logging should it become spammy after an attack is detected.
- */
-static unsigned char evaluate_security(const struct cache2_char* self) {
-  unsigned char c = self->cache_ro.c;
-
-  return (c != BOOLEAN_FALSE) && c && (self->cache_persist.c == BOOLEAN_TRUE);
-}
-
-int __android_log_security() {
-  static struct cache2_char security = {
-      PTHREAD_MUTEX_INITIALIZER, 0,
-      "persist.logd.security",   {{NULL, 0xFFFFFFFF}, BOOLEAN_FALSE},
-      "ro.organization_owned",   {{NULL, 0xFFFFFFFF}, BOOLEAN_FALSE},
-      evaluate_security};
-
-  return do_cache2_char(&security);
+  return res;
 }
 
 #else
@@ -348,6 +316,10 @@ int __android_log_is_loggable_len(int prio, const char*, size_t, int def) {
 
 int __android_log_is_debuggable() {
   return 1;
+}
+
+int __android_log_security() {
+  return 0;
 }
 
 #endif

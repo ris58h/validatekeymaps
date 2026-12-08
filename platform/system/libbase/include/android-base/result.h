@@ -43,9 +43,19 @@
 //
 // enum class MyError { A, B }; // assume that this is the error code you already have
 //
-// // To use the error code with Result, define a wrapper class that provides the following
-// operations and use the wrapper class as the second type parameter (E) when instantiating
-// Result<T, E>
+// // Result<T, E> natively supports enum types. If E is an enum type, the error code
+// // will automatically be converted to its string representation (e.g., "A" or "B")
+// // by parsing the compiler-generated string literal. For 8-bit enum types, all
+// // possible values are exhaustively checked. For larger enum types, values in the
+// // range [0, 256) are checked. If the value is outside the checked range or has
+// // no name, its numeric value will be printed instead.
+//
+// Result<T, MyError> val = Error<MyError>(MyError::A) << "some message";
+//
+// // If you need a custom printing format, or if you are using a non-enum custom
+// // error type, you can define a wrapper class that provides the following
+// // operations and use the wrapper class as the second type parameter (E) when
+// // instantiating Result<T, E>.
 //
 // 1. default constructor
 // 2. copy constructor / and move constructor if copying is expensive
@@ -61,15 +71,15 @@
 //   MyError value() const { return val_; }
 //   std::string print() const {
 //     switch(val_) {
-//       MyError::A: return "A";
-//       MyError::B: return "B";
+//       MyError::A: return "Custom A";
+//       MyError::B: return "Custom B";
 //     }
 //   }
 // };
 //
 // #define NewMyError(e) Error<MyErrorWrapper>(MyError::e)
 //
-// Result<T, MyError> val = NewMyError(A) << "some message";
+// Result<T, MyError> val_custom = NewMyError(A) << "some message";
 //
 // Formatting the error message using fmtlib:
 //
@@ -93,9 +103,14 @@
 
 #include <assert.h>
 #include <errno.h>
+#include <string.h>
 
+#include <cstdint>
+#include <limits>
+#include <optional>
 #include <sstream>
 #include <string>
+#include <string_view>
 #include <type_traits>
 
 #include "android-base/errors.h"
@@ -113,7 +128,7 @@ struct Errno {
   Errno(int e) : val_(e) {}
   int value() const { return val_; }
   operator int() const { return value(); }
-  std::string print() const { return strerror(value()); }
+  const char* print() const { return strerror(value()); }
 
   int val_;
 
@@ -125,25 +140,43 @@ struct Errno {
   }
 };
 
+static_assert(std::is_trivially_copyable_v<Errno> == true);
+
 template <typename E = Errno, bool include_message = true>
 struct ResultError {
   template <typename T, typename P, typename = std::enable_if_t<std::is_convertible_v<P, E>>>
   ResultError(T&& message, P&& code)
       : message_(std::forward<T>(message)), code_(E(std::forward<P>(code))) {}
 
+  ResultError(const ResultError& other) = default;
+  ResultError(ResultError&& other) = default;
+  ResultError& operator=(const ResultError& other) = default;
+  ResultError& operator=(ResultError&& other) = default;
+
   template <typename T>
   // NOLINTNEXTLINE(google-explicit-constructor)
-  operator android::base::expected<T, ResultError<E>>() const {
-    return android::base::unexpected(ResultError<E>(message_, code_));
+  operator android::base::expected<T, ResultError<E>>() && {
+    return android::base::unexpected(std::move(*this));
   }
 
-  std::string message() const { return message_; }
+  template <typename T>
+  // NOLINTNEXTLINE(google-explicit-constructor)
+  operator android::base::expected<T, ResultError<E>>() const& {
+    return android::base::unexpected(*this);
+  }
+
+  const std::string& message() const { return message_; }
   const E& code() const { return code_; }
 
  private:
   std::string message_;
   E code_;
 };
+
+template <typename E>
+auto format_as(ResultError<E, true> error) {
+  return error.message();
+}
 
 template <typename E>
 struct ResultError<E, /* include_message */ false> {
@@ -189,6 +222,91 @@ struct DoNothingStream {
 
   std::string str() const { return ""; }
 };
+
+// Check if a type has a print() method.
+template <typename T, typename = void>
+struct has_print : std::false_type {};
+
+template <typename T>
+struct has_print<T, std::void_t<decltype(std::declval<T>().print())>> : std::true_type {};
+
+template <typename T>
+inline constexpr bool has_print_v = has_print<T>::value;
+
+// Extract enum name using __PRETTY_FUNCTION__
+template <typename E, E V>
+constexpr std::optional<std::string_view> GetEnumName() {
+  static_assert(std::is_enum_v<E>);
+  std::string_view view = __PRETTY_FUNCTION__;
+
+  // Example output for Clang:
+  // "std::optional<std::string_view> android::base::internal::GetEnumName() [E = CustomError, V =
+  // CustomError::A]"
+  size_t value_begin = view.rfind("V = ");
+  if (value_begin == std::string_view::npos) return std::nullopt;
+
+  view = view.substr(value_begin + 4);
+
+  // Remove trailing "]"
+  size_t end_bracket = view.rfind(']');
+  if (end_bracket != std::string_view::npos) {
+    view = view.substr(0, end_bracket);
+  }
+
+  // Find the last "::" to isolate the enumerator name
+  size_t name_begin = view.rfind("::");
+  if (name_begin != std::string_view::npos) {
+    view = view.substr(name_begin + 2);
+  }
+
+  // If the value contains a parenthesis (e.g., "(CustomError)42"), it's not a valid named
+  // enumerator.
+  if (view.find(')') != std::string_view::npos) {
+    return std::nullopt;
+  }
+
+  return view;
+}
+
+// Search for the enum name within a given index sequence and offset
+template <typename E, intmax_t MinValue, size_t... Is>
+constexpr std::optional<std::string_view> EnumNameFromRangeImpl(E v, std::index_sequence<Is...>) {
+  std::optional<std::string_view> result;
+  // Fold expression: iterate through the sequence and find a matching enumerator.
+  // We use comma operator to assign the result when a match is found.
+  (void)(((v == static_cast<E>(MinValue + static_cast<intmax_t>(Is)))
+              ? (result = GetEnumName<E, static_cast<E>(MinValue + static_cast<intmax_t>(Is))>(),
+                 true)
+              : false) ||
+         ...);
+  return result;
+}
+
+// Convert an enum value to its string representation (name or number)
+template <typename E>
+std::string EnumToString(E v) {
+  if constexpr (std::is_enum_v<E>) {
+    using U = std::underlying_type_t<E>;
+    std::optional<std::string_view> name;
+
+    if constexpr (sizeof(U) == 1) {
+      // 8-bit underlying type: exhaustive search (256 values)
+      constexpr intmax_t min_val = std::numeric_limits<U>::min();
+      name = EnumNameFromRangeImpl<E, min_val>(v, std::make_index_sequence<256>{});
+    } else {
+      // > 8-bit: practical fallback range [0, 256)
+      name = EnumNameFromRangeImpl<E, 0>(v, std::make_index_sequence<256>{});
+    }
+
+    if (name && !name->empty()) {
+      return std::string(*name);
+    }
+    // Fallback to number if name is not found
+    return std::to_string(static_cast<U>(v));
+  }
+  return "";
+}
+
 }  // namespace internal
 
 template <typename E = Errno, bool include_message = true,
@@ -232,10 +350,19 @@ class Error {
     static_assert(include_message, "str() not supported when include_message = false");
     std::string str = ss_.str();
     if (has_code_) {
-      if (str.empty()) {
-        return code_.print();
+      std::string code_str;
+      if constexpr (internal::has_print_v<E>) {
+        code_str = code_.print();
+      } else if constexpr (std::is_enum_v<E>) {
+        code_str = internal::EnumToString(code_);
+      } else {
+        code_str = fmt::format("{}", code_);
       }
-      return std::move(str) + ": " + code_.print();
+
+      if (str.empty()) {
+        return code_str;
+      }
+      return std::move(str) + ": " + code_str;
     }
     return str;
   }
@@ -245,11 +372,11 @@ class Error {
   Error& operator=(const Error&) = delete;
   Error& operator=(Error&&) = delete;
 
-  template <typename T, typename... Args>
-  friend Error ErrorfImpl(const T&& fmt, const Args&... args);
+  template <typename... Args>
+  friend Error ErrorfImpl(fmt::format_string<Args...> fmt, const Args&... args);
 
-  template <typename T, typename... Args>
-  friend Error ErrnoErrorfImpl(const T&& fmt, const Args&... args);
+  template <typename... Args>
+  friend Error ErrnoErrorfImpl(fmt::format_string<Args...> fmt, const Args&... args);
 
  private:
   Error(bool has_code, E code, const std::string& message) : code_(code), has_code_(has_code) {
@@ -280,14 +407,19 @@ inline E ErrorCode(E code, T&& t, const Args&... args) {
   return ErrorCode(code, args...);
 }
 
-template <typename T, typename... Args>
-inline Error<Errno> ErrorfImpl(const T&& fmt, const Args&... args) {
-  return Error(false, ErrorCode(Errno{}, args...), fmt::format(fmt, args...));
+__attribute__((noinline)) ResultError<Errno> MakeResultErrorWithCode(std::string&& message,
+                                                                     Errno code);
+
+template <typename... Args>
+inline ResultError<Errno> ErrorfImpl(fmt::format_string<Args...> fmt, const Args&... args) {
+  return ResultError(fmt::vformat(fmt.get(), fmt::make_format_args(args...)),
+                     ErrorCode(Errno{}, args...));
 }
 
-template <typename T, typename... Args>
-inline Error<Errno> ErrnoErrorfImpl(const T&& fmt, const Args&... args) {
-  return Error<Errno>(true, Errno{errno}, fmt::format(fmt, args...));
+template <typename... Args>
+inline ResultError<Errno> ErrnoErrorfImpl(fmt::format_string<Args...> fmt, const Args&... args) {
+  Errno code{errno};
+  return MakeResultErrorWithCode(fmt::vformat(fmt.get(), fmt::make_format_args(args...)), code);
 }
 
 #define Errorf(fmt, ...) android::base::ErrorfImpl(FMT_STRING(fmt), ##__VA_ARGS__)
@@ -317,14 +449,10 @@ template <typename T>
 struct ConversionBase {
   ErrorType<T> error_;
   // T is a expected<U, ErrorType<T>>.
-  operator const T() const && {
-    return unexpected(std::move(error_));
-  }
+  operator T() const& { return unexpected(error_); }
+  operator T() && { return unexpected(std::move(error_)); }
 
-  operator const Code<T>() const && {
-    return error_.code();
-  }
-
+  operator Code<T>() const { return error_.code(); }
 };
 
 // User defined conversions can be followed by numeric conversions
@@ -339,9 +467,9 @@ struct NumericConversions<T,
     > : public ConversionBase<T>
 {
 #pragma push_macro("SPECIALIZED_CONVERSION")
-#define SPECIALIZED_CONVERSION(type)\
-  operator const expected<type, ErrorType<T>>() const &&\
-  { return unexpected(std::move(this->error_));}
+#define SPECIALIZED_CONVERSION(type)                                                  \
+  operator expected<type, ErrorType<T>>() const& { return unexpected(this->error_); } \
+  operator expected<type, ErrorType<T>>()&& { return unexpected(std::move(this->error_)); }
 
   SPECIALIZED_CONVERSION(int)
   SPECIALIZED_CONVERSION(short int)
@@ -373,6 +501,9 @@ template <class U>
 // Define a concept which **any** type matches to
 concept Universal = std::is_same_v<U, U>;
 #endif
+
+// A type that is never used.
+struct Never {};
 } // namespace impl
 
 template <typename T, typename E, bool include_message>
@@ -400,16 +531,22 @@ public:
   }
 
   // Consumes V when it's a fail value
-  static const OkOrFail<V> Fail(V&& v) {
+  static OkOrFail<V> Fail(V&& v) {
     assert(!IsOk(v));
     return OkOrFail<V>{std::move(v.error())};
   }
 
-  // We specialize as much as possible to avoid ambiguous conversion with
-  // templated expected ctor
-  operator const Result<C, E, include_message>() const && {
+  // We specialize as much as possible to avoid ambiguous conversion with templated expected ctor.
+  // We don't need this specialization if `C` is numeric because that case is already covered by
+  // `NumericConversions`.
+  operator Result<std::conditional_t<impl::IsNumeric<C>, impl::Never, C>, E, include_message>()
+      const& {
+    return unexpected(this->error_);
+  }
+  operator Result<std::conditional_t<impl::IsNumeric<C>, impl::Never, C>, E, include_message>() && {
     return unexpected(std::move(this->error_));
   }
+
 #ifdef __cpp_concepts
   // The idea here is to match this template method to any type (not simply trivial types).
   // The reason for including a constraint is to take advantage of the fact that a constrained
@@ -417,19 +554,30 @@ public:
   // specialization rules (thus avoiding ambiguity). So we use a universally matching constraint to
   // mark this function as less preferable (but still accepting of all types).
   template <impl::Universal U>
-#else
-  template <typename U>
-#endif
-  operator const Result<U, E, include_message>() const&& {
+  operator Result<U, E, include_message>() const& {
+    return unexpected(this->error_);
+  }
+  template <impl::Universal U>
+  operator Result<U, E, include_message>() && {
     return unexpected(std::move(this->error_));
   }
+#else
+  template <typename U>
+  operator Result<U, E, include_message>() const& {
+    return unexpected(this->error_);
+  }
+  template <typename U>
+  operator Result<U, E, include_message>() && {
+    return unexpected(std::move(this->error_));
+  }
+#endif
 
-  static std::string ErrorMessage(const V& val) { return val.error().message(); }
+  static const std::string& ErrorMessage(const V& val) { return val.error().message(); }
 };
 
-// Macros for testing the results of functions that return android::base::Result.
-// These also work with base::android::expected.
-// For advanced matchers and customized error messages, see result-gtest.h.
+// Macros for testing the results of functions that return android::base::Result. These also work
+// with base::android::expected. They assume the user depends on libgmock and includes
+// gtest/gtest.h. For advanced matchers and customized error messages, see result-gmock.h.
 
 #define ASSERT_RESULT_OK(stmt)                            \
   if (const auto& tmp = (stmt); !tmp.ok())                \

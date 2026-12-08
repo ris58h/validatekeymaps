@@ -1102,8 +1102,13 @@ jint JNI_GetDefaultJavaVMInitArgs(void*);
 jint JNI_CreateJavaVM(JavaVM**, JNIEnv**, void*);
 jint JNI_GetCreatedJavaVMs(JavaVM**, jsize, jsize*);
 
+#ifdef _WIN32
+#define JNIIMPORT  __declspec(dllimport)
+#define JNIEXPORT  __declspec(dllexport)
+#else
 #define JNIIMPORT
 #define JNIEXPORT  __attribute__ ((visibility ("default")))
+#endif
 #define JNICALL
 
 /*
@@ -1139,3 +1144,4 @@ JNIEXPORT void JNI_OnUnload(JavaVM* vm, void* reserved);
 
 #define JNI_COMMIT      1           /* copy content, do not free buffer */
 #define JNI_ABORT       2           /* free buffer w/o copying back */
+

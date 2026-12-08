@@ -1,54 +1,38 @@
-diff --git platform/system/libbase/posix_strerror_r.cpp platform/system/libbase/posix_strerror_r.cpp
-index 5363027..7594071 100644
+--- platform/system/core/libutils/Tokenizer.cpp
++++ platform/system/core/libutils/Tokenizer.cpp
+@@ -62,6 +62,12 @@
+         } else {
+             size_t length = size_t(stat.st_size);
+ 
++            // Keep empty files valid input without attempting to map zero bytes.
++            if (length == 0) {
++                close(fd);
++                return fromContents(filename, "", outTokenizer);
++            }
++
+             FileMap* fileMap = new FileMap();
+             bool ownBuffer = false;
+             char* buffer;
 --- platform/system/libbase/posix_strerror_r.cpp
 +++ platform/system/libbase/posix_strerror_r.cpp
-@@ -16,7 +16,7 @@
+@@ -16,7 +16,9 @@
  
  /* Undefine _GNU_SOURCE so that this compilation unit can access the
   * posix version of strerror_r */
--#undef _GNU_SOURCE
-+// #undef _GNU_SOURCE
++#if !defined(__EMSCRIPTEN__)
+ #undef _GNU_SOURCE
++#endif
  #include <string.h>
  
  namespace android {
-diff --git platform/system/libbase/threads.cpp platform/system/libbase/threads.cpp
-index fe408d2..58283b4 100644
---- platform/system/libbase/threads.cpp
-+++ platform/system/libbase/threads.cpp
-@@ -41,6 +41,8 @@ uint64_t GetThreadId() {
-   return syscall(__NR_gettid);
- #elif defined(_WIN32)
-   return GetCurrentThreadId();
-+#else
-+  return 0;
- #endif
- }
- 
-diff --git platform/system/logging/liblog/logger_write.cpp platform/system/logging/liblog/logger_write.cpp
-index 296e02f..eb39372 100644
 --- platform/system/logging/liblog/logger_write.cpp
 +++ platform/system/logging/liblog/logger_write.cpp
-@@ -277,6 +277,8 @@ static uint64_t GetThreadId() {
-   return syscall(__NR_gettid);
- #elif defined(_WIN32)
-   return GetCurrentThreadId();
-+#else
-+  return 0;
- #endif
- }
+@@ -237,7 +237,7 @@
  
-diff --git platform/frameworks/native/libs/ui/include/ui/FatVector.h platform/frameworks/native/libs/ui/include/ui/FatVector.h
---- platform/frameworks/native/libs/ui/include/ui/FatVector.h
-+++ platform/frameworks/native/libs/ui/include/ui/FatVector.h
-@@ -43,6 +43,11 @@
- 
-     typedef T value_type; // needed to implement std::allocator
-     typedef T* pointer;   // needed to implement std::allocator
-+
-+    template <typename U>
-+    struct rebind {
-+        using other = InlineStdAllocator<U, SIZE>;
-+    };
- 
-     explicit InlineStdAllocator(Allocation& allocation) : mAllocation(allocation) {}
-     InlineStdAllocator(const InlineStdAllocator& other) : mAllocation(other.mAllocation) {}
+ // Copied from base/threads.cpp
+ static uint64_t GetThreadId() {
+-#if defined(__BIONIC__)
++#if defined(__BIONIC__) || defined(__EMSCRIPTEN__)
+   return gettid();
+ #elif defined(__APPLE__)
+   uint64_t tid;

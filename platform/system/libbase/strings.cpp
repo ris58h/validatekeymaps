@@ -16,8 +16,6 @@
 
 #include "android-base/strings.h"
 
-#include "android-base/stringprintf.h"
-
 #include <stdlib.h>
 #include <string.h>
 
@@ -69,11 +67,6 @@ std::vector<std::string> Tokenize(const std::string& s, const std::string& delim
   return result;
 }
 
-[[deprecated("Retained only for binary compatibility (symbol name)")]]
-std::string Trim(const std::string& s) {
-  return Trim(std::string_view(s));
-}
-
 template std::string Trim(const char*&);
 template std::string Trim(const char*&&);
 template std::string Trim(const std::string&);
@@ -81,19 +74,27 @@ template std::string Trim(const std::string&&);
 template std::string Trim(std::string_view&);
 template std::string Trim(std::string_view&&);
 
-// These cases are probably the norm, so we mark them extern in the header to
-// aid compile time and binary size.
+// These cases were measured either to be used during build by more than one binary, or during
+// runtime as a significant portion of total calls.
+// Instantiate them to aid compile time and binary size.
+template std::string Join(std::vector<std::string>&, char);
+template std::string Join(std::vector<std::string>&, const char*);
+template std::string Join(std::vector<std::string>&&, const char*);
 template std::string Join(const std::vector<std::string>&, char);
-template std::string Join(const std::vector<const char*>&, char);
-template std::string Join(const std::vector<std::string>&, const std::string&);
-template std::string Join(const std::vector<const char*>&, const std::string&);
+template std::string Join(const std::vector<std::string>&, const char*);
+template std::string Join(const std::vector<std::string>&&, const char*);
+template std::string Join(std::set<std::string>&, const char*);
+template std::string Join(const std::set<std::string>&, char);
+template std::string Join(const std::set<std::string>&, const char*);
+template std::string Join(const std::unordered_set<std::string>&, const char*);
+
 
 bool StartsWith(std::string_view s, std::string_view prefix) {
-  return s.substr(0, prefix.size()) == prefix;
+  return s.starts_with(prefix);
 }
 
 bool StartsWith(std::string_view s, char prefix) {
-  return !s.empty() && s.front() == prefix;
+  return s.starts_with(prefix);
 }
 
 bool StartsWithIgnoreCase(std::string_view s, std::string_view prefix) {
@@ -101,11 +102,11 @@ bool StartsWithIgnoreCase(std::string_view s, std::string_view prefix) {
 }
 
 bool EndsWith(std::string_view s, std::string_view suffix) {
-  return s.size() >= suffix.size() && s.substr(s.size() - suffix.size(), suffix.size()) == suffix;
+  return s.ends_with(suffix);
 }
 
 bool EndsWith(std::string_view s, char suffix) {
-  return !s.empty() && s.back() == suffix;
+  return s.ends_with(suffix);
 }
 
 bool EndsWithIgnoreCase(std::string_view s, std::string_view suffix) {
@@ -140,8 +141,13 @@ std::string ErrnoNumberAsString(int errnum) {
   char buf[100];
   buf[0] = '\0';
   int strerror_err = posix_strerror_r(errnum, buf, sizeof(buf));
-  if (strerror_err < 0) {
-    return StringPrintf("Failed to convert errno %d to string: %d", errnum, strerror_err);
+  if (strerror_err != 0) {
+    if (posix_strerror_r(strerror_err, buf, sizeof(buf)) == 0) {
+      return StrCat("Failed to convert errno ", std::to_string(errnum),
+                    " to string: ", buf);
+    }
+    return StrCat("Failed to convert errno ", std::to_string(errnum),
+                  " to string (error code: ", std::to_string(strerror_err), ")");
   }
   return buf;
 }
