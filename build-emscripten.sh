@@ -1,6 +1,6 @@
 patch -i emscripten/platform.patch
 
-emcc -O2 -o validatekeymaps.js -std=c++17 platform/**/*.cc platform/**/*.cpp \
+em++ -O2 -o validatekeymaps.js -std=c++17 platform/**/*.cc platform/**/*.cpp \
   -isystem platform/external/fmtlib/include \
   -isystem platform/frameworks/native/include \
   -isystem platform/frameworks/native/libs/gui/include \

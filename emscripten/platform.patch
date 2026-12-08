@@ -37,3 +37,18 @@ index 296e02f..eb39372 100644
  #endif
  }
  
+diff --git platform/frameworks/native/libs/ui/include/ui/FatVector.h platform/frameworks/native/libs/ui/include/ui/FatVector.h
+--- platform/frameworks/native/libs/ui/include/ui/FatVector.h
++++ platform/frameworks/native/libs/ui/include/ui/FatVector.h
+@@ -43,6 +43,11 @@
+ 
+     typedef T value_type; // needed to implement std::allocator
+     typedef T* pointer;   // needed to implement std::allocator
++
++    template <typename U>
++    struct rebind {
++        using other = InlineStdAllocator<U, SIZE>;
++    };
+ 
+     explicit InlineStdAllocator(Allocation& allocation) : mAllocation(allocation) {}
+     InlineStdAllocator(const InlineStdAllocator& other) : mAllocation(other.mAllocation) {}
